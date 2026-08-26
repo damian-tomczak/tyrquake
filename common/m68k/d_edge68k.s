@@ -656,6 +656,19 @@ _D_DrawSurfaces
 		fadd    fp6,fp5
 		fmove.s fp5,(a1)+
 
+*	plane->signbits = SignbitsForPlane(plane);  (bit i set when normal[i] < 0)
+		moveq   #0,d1
+		ftst    fp3
+		fbge    .sb3_0
+		addq.w  #1,d1
+.sb3_0		ftst    fp4
+		fbge    .sb3_1
+		addq.w  #2,d1
+.sb3_1		ftst    fp5
+		fbge    .sb3_2
+		addq.w  #4,d1
+.sb3_2		move.b  d1,MPLANE_SIGNBITS-12(a1)
+
 		fmul    fp7,fp3
 		fmul.s  (a4),fp4
 		fadd    fp4,fp3
@@ -890,6 +903,19 @@ _D_DrawSurfaces
 		fmul    fp0,fp6
 		fadd    fp6,fp5
 		fmove.s fp5,(a1)+
+
+*	plane->signbits = SignbitsForPlane(plane);  (bit i set when normal[i] < 0)
+		moveq   #0,d1
+		ftst    fp3
+		fbge    .sb4_0
+		addq.w  #1,d1
+.sb4_0		ftst    fp4
+		fbge    .sb4_1
+		addq.w  #2,d1
+.sb4_1		ftst    fp5
+		fbge    .sb4_2
+		addq.w  #4,d1
+.sb4_2		move.b  d1,MPLANE_SIGNBITS-12(a1)
 
 		fmul    fp7,fp3
 		fmul.s  (a4),fp4

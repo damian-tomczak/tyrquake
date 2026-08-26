@@ -189,6 +189,19 @@ _R_RotateBmodel
 		fadd    fp6,fp5
 		fmove.s fp5,(a1)+
 
+*	plane->signbits = SignbitsForPlane(plane);  (bit i set when normal[i] < 0)
+		moveq   #0,d1
+		ftst    fp3
+		fbge    .sb_0
+		addq.w  #1,d1
+.sb_0		ftst    fp4
+		fbge    .sb_1
+		addq.w  #2,d1
+.sb_1		ftst    fp5
+		fbge    .sb_2
+		addq.w  #4,d1
+.sb_2		move.b  d1,MPLANE_SIGNBITS-12(a1)
+
 		fmul    fp7,fp3
 		fmul.s  (a3),fp4
 		fadd    fp4,fp3
