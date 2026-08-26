@@ -353,6 +353,8 @@ R_DrawSprite(const entity_t *e)
 	Sys_Error("%s: Bad sprite type %d", __func__, psprite->type);
     }
 
+    r_spritedesc.type = psprite->type;
+
     R_RotateSprite(psprite->beamlength);
 
     R_SetupAndDrawSprite();

@@ -23,6 +23,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #include <float.h>
 
+#include "console.h"
 #include "d_local.h"
 #include "quakedef.h"
 #include "render.h"
@@ -31,15 +32,25 @@ static int sprite_height;
 static int minindex, maxindex;
 static sspan_t *sprite_spans;
 
-#if !defined(USE_X86_ASM) && !defined(USE_M68K_ASM)
+#if !defined(USE_X86_ASM)
 
 /*
 =====================
 D_SpriteDrawSpans
 =====================
 */
+#if defined(USE_M68K_ASM)
+/*
+ * The m68k D_SpriteDrawSpans evaluates 1/z and t only once per span, which
+ * is exact only for SPR_VP_PARALLEL sprites; every other sprite type is
+ * drawn by this generic C version instead (see D_DrawSprite).
+ */
+static void
+D_SpriteDrawSpansGeneric(sspan_t * pspan)
+#else
 void
 D_SpriteDrawSpans(sspan_t * pspan)
+#endif
 {
     int count, spancount, izistep;
     int izi;
@@ -428,5 +439,21 @@ D_DrawSprite(void)
     D_SpriteCalculateGradients();
     D_SpriteScanLeftEdge();
     D_SpriteScanRightEdge();
+#if defined(USE_M68K_ASM)
+    if (r_spritedesc.type == SPR_VP_PARALLEL) {
+	D_SpriteDrawSpans(sprite_spans);
+    } else {
+	static unsigned warned_types;
+
+	if (!(warned_types & (1u << r_spritedesc.type))) {
+	    warned_types |= 1u << r_spritedesc.type;
+	    Con_Printf("%s: sprite type %d drawn by the C span drawer "
+		       "(m68k asm handles SPR_VP_PARALLEL only)\n",
+		       __func__, r_spritedesc.type);
+	}
+	D_SpriteDrawSpansGeneric(sprite_spans);
+    }
+#else
     D_SpriteDrawSpans(sprite_spans);
+#endif
 }

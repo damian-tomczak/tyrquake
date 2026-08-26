@@ -98,6 +98,7 @@ typedef struct {
     const mspriteframe_t *pspriteframe;
     vec3_t vup, vright, vpn;	// in worldspace
     float nearzi;
+    int type;			// SPR_* sprite type of the model being drawn
 } spritedesc_t;
 
 extern cvar_t r_drawflat;
