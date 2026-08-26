@@ -270,7 +270,7 @@ _R_StepActiveU
 		move.l  EDGE_PREV(a5),a5        ;pwedge = pedge->prev->prev
 .loop2
 		cmp.l   EDGE_U(a5),d0           ;while (pwedge->u > pedge->u)
-		bgt.b   .cont
+		bge.b   .cont
 		move.l  EDGE_PREV(a5),a5        ;pwedge = pwedge->prev
 		bra.b   .loop2
 .cont
