@@ -659,6 +659,8 @@ DoRecursion
 *                                }
 
 .else
+		tst.b   CLIP_RIGHTEDGE(a2)
+		beq.b   .cont
 		move.l  #1,_r_rightclipped
 		lea     _r_rightexit,a1
 		move.l  (a3)+,(a1)+
@@ -750,6 +752,8 @@ DoRecursion
 *                                }
 
 .else2
+		tst.b   CLIP_RIGHTEDGE(a2)
+		beq.b   .cont3
 		move.l  #1,_r_rightclipped
 		lea     _r_rightenter,a0
 		move.l  (a3)+,(a0)+
