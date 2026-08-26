@@ -27,11 +27,11 @@
 	XREF	_paintedtime
 	XREF	_volume
 
-	XREF	_sound_atari_init
-	XREF	_sound_atari_shutdown
+	XDEF	_sound_atari_init
+	XDEF	_sound_atari_shutdown
 
 
-	XREF	_S_TransferPaintBuffer
+	XDEF	_S_TransferPaintBuffer
 	CNOP	0,4
 _S_TransferPaintBuffer:
 	movem.l	d2-d7/a2-a3,-(sp)
