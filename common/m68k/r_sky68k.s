@@ -101,7 +101,7 @@ _R_MakeSky
 		addq.l  #1,d1                   ;y++
 		cmp.l   #SKYSIZE,d1
 		blt.b   .loop
-		move.b  #1,_r_skymade           ;r_skymade = 1
+		move.l  #1,_r_skymade           ;r_skymade = 1
 .exit
 		movem.l (sp)+,d2-d5/a2
 		rts
