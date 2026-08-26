@@ -165,10 +165,6 @@ skip_my:
 	jmp	([old_ikbdsys])
 
 
-	data
-
-_reset_mouse_deltas:
-	dc.l	1				; true
 
 	bss
 
