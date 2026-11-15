@@ -901,12 +901,22 @@ Sbar_Draw(void)
     if (scr_con_current == vid.height)
 	return;			// console is full screen
 
+#ifndef GROAD_GL
     if (sb_updates >= vid.numpages)
 	return;
+#endif
 
     scr_copyeverything = 1;
 
+#ifdef GROAD_GL
+    /*
+     * GROAD presents each frame as self-contained, so status pixels cannot
+     * be retained implicitly from an older back buffer.
+     */
+    sb_updates = 0;
+#else
     sb_updates++;
+#endif
 
     if (sb_lines && vid.width > 320)
 	Draw_TileClear(0, vid.height - sb_lines, vid.width, sb_lines);

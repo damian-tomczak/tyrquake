@@ -786,8 +786,10 @@ Sbar_Draw(void)
     char st[512];
 
     headsup = !(cl_sbar.value || scr_viewsize.value < 100);
+#ifndef GROAD_GL
     if ((sb_updates >= vid.numpages) && !headsup)
 	return;
+#endif
 
     if (scr_con_current == vid.height)
 	return;			// console is full screen
@@ -795,7 +797,15 @@ Sbar_Draw(void)
     scr_copyeverything = 1;
 //      scr_fullupdate = 0;
 
+#ifdef GROAD_GL
+    /*
+     * GROAD presents each frame as self-contained, so status pixels cannot
+     * be retained implicitly from an older back buffer.
+     */
+    sb_updates = 0;
+#else
     sb_updates++;
+#endif
 
 // top line
     if (sb_lines > 24) {

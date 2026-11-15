@@ -36,6 +36,9 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #ifdef GLQUAKE
 #include "glquake.h"
+#ifdef GROAD_GL
+#include "groad_gl1_compat.h"
+#endif
 #else
 #include "d_iface.h"
 #include "r_local.h"
@@ -1355,6 +1358,10 @@ SCR_UpdateScreen(void)
     V_RenderView();
 
 #ifdef GLQUAKE
+#ifdef GROAD_GL
+    if (groad_gl1_taau_pre_hud() != 0)
+        Sys_Error("TAAU capture: cannot record the pre-HUD scene boundary");
+#endif
     GL_Set2D();
 
     /* draw any areas not covered by the refresh */

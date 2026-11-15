@@ -26,6 +26,10 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "qpic.h"
 #include "sys.h"
 
+#ifdef GROAD_GL
+#include "groad_gl1_compat.h"
+#endif
+
 #ifdef NQ_HACK
 #include "host.h"
 #endif
@@ -165,6 +169,7 @@ GL_FindTexture(const char *name)
 GL_Upload32
 ===============
 */
+#ifndef GROAD_GL
 static void
 GL_Upload32(qpic32_t *pic, qboolean mipmap, qboolean alpha)
 {
@@ -227,6 +232,7 @@ GL_Upload32(qpic32_t *pic, qboolean mipmap, qboolean alpha)
 
     Hunk_FreeToLowMark(mark);
 }
+#endif
 
 /*
 ===============
@@ -236,6 +242,46 @@ GL_Upload8
 void
 GL_Upload8(const qpic8_t *pic, qboolean mipmap)
 {
+#ifdef GROAD_GL
+    int width, height, mark;
+    byte *scaled;
+
+    if (!gl_npotable || !gl_npot.value) {
+	width = 1;
+	while (width < pic->width)
+	    width <<= 1;
+	height = 1;
+	while (height < pic->height)
+	    height <<= 1;
+    } else {
+	width = pic->width;
+	height = pic->height;
+    }
+    width >>= (int)gl_picmip.value;
+    width = qclamp(width, 1, (int)gl_max_size.value);
+    height >>= (int)gl_picmip.value;
+    height = qclamp(height, 1, (int)gl_max_size.value);
+
+    mark = Hunk_LowMark();
+    scaled = Hunk_Alloc(width * height);
+    for (int y = 0; y < height; ++y) {
+	int sy = y * pic->height / height;
+	for (int x = 0; x < width; ++x) {
+	    int sx = x * pic->width / width;
+	    scaled[y * width + x] = pic->pixels[sy * pic->stride + sx];
+	}
+    }
+    if (groad_gl1_tex_image_2d_indexed8(
+	    width, height, width, scaled,
+	    (const byte *)d_8to24table, -1) != 0) {
+	Con_Printf("GROAD indexed texture upload failed\n");
+    }
+    glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
+		    mipmap ? glmode->min_filter : glmode->mag_filter);
+    glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER,
+		    glmode->mag_filter);
+    Hunk_FreeToLowMark(mark);
+#else
     qpic32_t *pic32;
     int mark;
 
@@ -246,6 +292,7 @@ GL_Upload8(const qpic8_t *pic, qboolean mipmap)
     GL_Upload32(pic32, mipmap, false);
 
     Hunk_FreeToLowMark(mark);
+#endif
 }
 
 /*
@@ -256,6 +303,46 @@ GL_Upload8_Alpha
 void
 GL_Upload8_Alpha(const qpic8_t *pic, qboolean mipmap, byte alpha)
 {
+#ifdef GROAD_GL
+    int width, height, mark;
+    byte *scaled;
+
+    if (!gl_npotable || !gl_npot.value) {
+	width = 1;
+	while (width < pic->width)
+	    width <<= 1;
+	height = 1;
+	while (height < pic->height)
+	    height <<= 1;
+    } else {
+	width = pic->width;
+	height = pic->height;
+    }
+    width >>= (int)gl_picmip.value;
+    width = qclamp(width, 1, (int)gl_max_size.value);
+    height >>= (int)gl_picmip.value;
+    height = qclamp(height, 1, (int)gl_max_size.value);
+
+    mark = Hunk_LowMark();
+    scaled = Hunk_Alloc(width * height);
+    for (int y = 0; y < height; ++y) {
+	int sy = y * pic->height / height;
+	for (int x = 0; x < width; ++x) {
+	    int sx = x * pic->width / width;
+	    scaled[y * width + x] = pic->pixels[sy * pic->stride + sx];
+	}
+    }
+    if (groad_gl1_tex_image_2d_indexed8(
+	    width, height, width, scaled,
+	    (const byte *)d_8to24table, alpha) != 0) {
+	Con_Printf("GROAD indexed alpha texture upload failed\n");
+    }
+    glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
+		    mipmap ? glmode->min_filter : glmode->mag_filter);
+    glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER,
+		    glmode->mag_filter);
+    Hunk_FreeToLowMark(mark);
+#else
     qpic32_t *pic32;
     int mark;
 
@@ -266,6 +353,7 @@ GL_Upload8_Alpha(const qpic8_t *pic, qboolean mipmap, byte alpha)
     GL_Upload32(pic32, mipmap, true);
 
     Hunk_FreeToLowMark(mark);
+#endif
 }
 
 /*

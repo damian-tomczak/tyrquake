@@ -170,8 +170,102 @@ else
 SDL_CFLAGS_DEFAULT := $(shell sdl2-config --cflags)
 SDL_LFLAGS_DEFAULT := $(shell sdl2-config --libs)
 endif
+
 SDL_CFLAGS ?= $(SDL_CFLAGS_DEFAULT)
 SDL_LFLAGS ?= $(SDL_LFLAGS_DEFAULT)
+endif
+
+ifneq (,$(filter groad,$(VID_TARGET) $(IN_TARGET)))
+GROAD_HOST_DIR ?= $(abspath $(TOPDIR)/../host/linux)
+GROAD_CFLAGS ?= $(shell pkg-config --cflags wayland-client wayland-cursor libdrm gbm libdecor-0 xkbcommon 2>/dev/null)
+GROAD_LFLAGS ?= $(shell pkg-config --libs wayland-client wayland-cursor libdrm gbm libdecor-0 xkbcommon 2>/dev/null)
+GROAD_BACKEND ?= fpga
+GROAD_TANG_LIVE ?= N
+GROAD_TANG_BULK ?= N
+GROAD_TANG_READ_BATCH ?= N
+GROAD_TANG_DMABUF ?= N
+GROAD_TANG_HOST_BURST ?= N
+GROAD_TANG_READ_STREAM ?= N
+GROAD_TANG_UPLOAD_BATCH ?= N
+GROAD_UPSCALER_DIR ?= $(abspath $(TOPDIR)/../upscaler)
+ifeq ($(GROAD_TANG_UPLOAD_BATCH),Y)
+ifneq ($(GROAD_TANG_READ_STREAM),Y)
+$(error GROAD_TANG_UPLOAD_BATCH requires GROAD_TANG_READ_STREAM=Y)
+endif
+endif
+ifeq ($(GROAD_TANG_READ_STREAM),Y)
+ifneq ($(GROAD_TANG_DMABUF),Y)
+$(error GROAD_TANG_READ_STREAM requires GROAD_TANG_DMABUF=Y)
+endif
+ifeq ($(GROAD_TANG_HOST_BURST),Y)
+$(error GROAD_TANG_READ_STREAM and GROAD_TANG_HOST_BURST require different firmware)
+endif
+endif
+ifeq ($(GROAD_TANG_HOST_BURST),Y)
+ifneq ($(GROAD_TANG_DMABUF),Y)
+$(error GROAD_TANG_HOST_BURST requires GROAD_TANG_DMABUF=Y)
+endif
+endif
+ifeq ($(GROAD_TANG_DMABUF),Y)
+ifneq ($(GROAD_TANG_LIVE),Y)
+$(error GROAD_TANG_DMABUF requires GROAD_TANG_LIVE=Y)
+endif
+ifneq ($(filter Y,$(GROAD_TANG_BULK) $(GROAD_TANG_READ_BATCH)),)
+$(error GROAD_TANG_DMABUF cannot be combined with GROAD_TANG_BULK or GROAD_TANG_READ_BATCH)
+endif
+endif
+ifeq ($(GROAD_TANG_READ_BATCH),Y)
+ifneq ($(GROAD_TANG_LIVE),Y)
+$(error GROAD_TANG_READ_BATCH requires GROAD_TANG_LIVE=Y)
+endif
+endif
+ifeq ($(GROAD_BACKEND),software)
+GROAD_BACKEND_CPPFLAGS := -DGROAD_BACKEND_SOFTWARE
+else ifneq ($(GROAD_BACKEND),fpga)
+$(error Unsupported GROAD_BACKEND '$(GROAD_BACKEND)'; use fpga or software)
+endif
+GROAD_STATIC_LIBS := \
+	$(GROAD_HOST_DIR)/build/libgroadumd.a \
+	$(GROAD_HOST_DIR)/build/libgroadwindow.a \
+	$(GROAD_HOST_DIR)/build/libmygpubackend.a
+ifeq ($(GROAD_TANG_LIVE),Y)
+ifneq ($(GROAD_BACKEND),fpga)
+$(error GROAD_TANG_LIVE requires the real fpga renderer)
+endif
+GROAD_BACKEND_CPPFLAGS += -DGROAD_TANG_LIVE -iquote $(GROAD_UPSCALER_DIR)/client -iquote $(GROAD_UPSCALER_DIR)/include
+GROAD_BACKEND_CPPFLAGS += -pthread
+GROAD_LFLAGS += -pthread
+ifeq ($(GROAD_TANG_DMABUF),Y)
+ifeq ($(GROAD_TANG_READ_STREAM),Y)
+ifeq ($(GROAD_TANG_UPLOAD_BATCH),Y)
+GROAD_STATIC_LIBS += $(GROAD_HOST_DIR)/build/libtaauuploadbatch.a
+else
+GROAD_STATIC_LIBS += $(GROAD_HOST_DIR)/build/libtaaureadstream.a
+endif
+GROAD_BACKEND_CPPFLAGS += -DGROAD_TANG_READ_STREAM
+else ifeq ($(GROAD_TANG_HOST_BURST),Y)
+GROAD_STATIC_LIBS += $(GROAD_HOST_DIR)/build/libtaauhostburst.a
+GROAD_BACKEND_CPPFLAGS += -DGROAD_TANG_HOST_BURST
+else
+GROAD_STATIC_LIBS += $(GROAD_HOST_DIR)/build/libtaaudmabuf.a
+endif
+GROAD_BACKEND_CPPFLAGS += -DGROAD_TANG_DMABUF
+else
+ifeq ($(GROAD_TANG_READ_BATCH),Y)
+ifeq ($(GROAD_TANG_BULK),Y)
+$(error GROAD_TANG_READ_BATCH and GROAD_TANG_BULK require different firmware and cannot be combined)
+endif
+GROAD_STATIC_LIBS += $(GROAD_HOST_DIR)/build/libtaaureadbatch.a
+GROAD_BACKEND_CPPFLAGS += -DGROAD_TANG_READ_BATCH
+else
+ifeq ($(GROAD_TANG_BULK),Y)
+GROAD_STATIC_LIBS += $(GROAD_HOST_DIR)/build/libtaaubulk.a
+GROAD_BACKEND_CPPFLAGS += -DGROAD_TANG_BULK
+endif
+GROAD_STATIC_LIBS += $(GROAD_HOST_DIR)/build/libtaaulive.a
+endif
+endif
+endif
 endif
 
 # ============================================================================
@@ -271,6 +365,9 @@ PRGFLAGS ?=
 ASFLAGS ?=
 CFLAGS  ?=
 CFLAGS  := $(CFLAGS) -Wall -Wno-trigraphs -Wwrite-strings
+CFLAGS  += $(call cc-option,-fcommon,)
+# Quake's qboolean enumerators require pre-C23 C semantics.
+CFLAGS  += $(call cc-option,-std=gnu11,)
 
 ifeq ($(DEBUG),Y)
 CFLAGS += -g
@@ -913,8 +1010,10 @@ endif
 # If we are on OSX (Darwin) and this is not the GLX target, we will link with
 # "-framework OpenGL" instead. Otherwise, link with libGL as normal
 # => if ($TARGET_UNIX != darwin || $VID_TARGET == x11)...
+ifneq ($(VID_TARGET),groad)
 ifneq ($(filter-out darwin,$(TARGET_UNIX))$(filter x11,$(VID_TARGET)),)
 GL_LIBS     += GL
+endif
 endif
 endif
 
@@ -955,6 +1054,13 @@ SW_OBJS += vid_sdl.o sdl_common.o
 GL_OBJS += vid_sgl.o sdl_common.o
 CL_CPPFLAGS += $(SDL_CFLAGS)
 CL_LFLAGS += $(SDL_LFLAGS)
+else ifeq ($(VID_TARGET),groad)
+GL_OBJS += vid_groad.o groad_gl1_compat.o
+ifeq ($(GROAD_TANG_LIVE),Y)
+GL_OBJS += groad_tang_present.o groad_tang_capture.o
+endif
+CL_CPPFLAGS += -DGROAD_GL -iquote $(GROAD_HOST_DIR) $(GROAD_CFLAGS) $(GROAD_BACKEND_CPPFLAGS)
+GL_LFLAGS += $(GROAD_STATIC_LIBS) $(GROAD_LFLAGS)
 else ifeq ($(VID_TARGET),atari)
 CL_OBJS += vid_atari.o vid_atari_asm.o
 SW_OBJS += vid_atari.o vid_atari_asm.o
@@ -978,6 +1084,9 @@ else ifeq ($(IN_TARGET),win)
 CL_OBJS += in_win.o
 else ifeq ($(IN_TARGET),sdl)
 CL_OBJS += in_sdl.o sdl_common.o
+else ifeq ($(IN_TARGET),groad)
+CL_OBJS += in_groad.o
+CL_CPPFLAGS += -iquote $(GROAD_HOST_DIR) $(GROAD_CFLAGS)
 else ifeq ($(IN_TARGET),atari)
 CL_OBJS += in_atari.o keys_atari_asm.o
 endif
@@ -1062,6 +1171,10 @@ ALL_QWSV_LFLAGS += $(patsubst %,-l%,$(ALL_QWSV_LIBS))
 # ============================================================================
 # Build Rules
 # ============================================================================
+
+ifeq ($(VID_TARGET),groad)
+$(BIN_DIR)/tyr-glquake$(EXT): $(GROAD_STATIC_LIBS)
+endif
 
 $(BIN_DIR)/tyr-quake$(EXT):	$(patsubst %,$(NQSWDIR)/%,$(ALL_NQSW_OBJS))
 	$(call do_cc_link,$(ALL_NQSW_LFLAGS))

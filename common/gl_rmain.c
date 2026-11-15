@@ -30,6 +30,9 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "sys.h"
 #include "vid.h"
 #include "view.h"
+#ifdef GROAD_GL
+#include "groad_gl1_compat.h"
+#endif
 
 entity_t r_worldentity;
 qboolean r_cache_thrash;	// compatability
@@ -1335,6 +1338,13 @@ R_SetupGL(void)
 		 -r_refdef.vieworg[2]);
 
     glGetFloatv(GL_MODELVIEW_MATRIX, r_world_matrix);
+#ifdef GROAD_GL
+    /* Save the primary camera before entity/viewmodel matrices or mirrors.
+     * This metadata does not claim per-pixel motion or change the projection. */
+    groad_gl1_taau_view(r_refdef.vieworg, r_refdef.viewangles,
+                       r_refdef.fov_x, r_refdef.fov_y, cl.time,
+                       mirror, envmap);
+#endif
 
     //
     // set drawing parms
