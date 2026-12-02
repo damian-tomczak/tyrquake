@@ -186,13 +186,7 @@ GROAD_TANG_READ_BATCH ?= N
 GROAD_TANG_DMABUF ?= N
 GROAD_TANG_HOST_BURST ?= N
 GROAD_TANG_READ_STREAM ?= N
-GROAD_TANG_UPLOAD_BATCH ?= N
 GROAD_UPSCALER_DIR ?= $(abspath $(TOPDIR)/../upscaler)
-ifeq ($(GROAD_TANG_UPLOAD_BATCH),Y)
-ifneq ($(GROAD_TANG_READ_STREAM),Y)
-$(error GROAD_TANG_UPLOAD_BATCH requires GROAD_TANG_READ_STREAM=Y)
-endif
-endif
 ifeq ($(GROAD_TANG_READ_STREAM),Y)
 ifneq ($(GROAD_TANG_DMABUF),Y)
 $(error GROAD_TANG_READ_STREAM requires GROAD_TANG_DMABUF=Y)
@@ -224,10 +218,8 @@ GROAD_BACKEND_CPPFLAGS := -DGROAD_BACKEND_SOFTWARE
 else ifneq ($(GROAD_BACKEND),fpga)
 $(error Unsupported GROAD_BACKEND '$(GROAD_BACKEND)'; use fpga or software)
 endif
-GROAD_STATIC_LIBS := \
-	$(GROAD_HOST_DIR)/build/libgroadumd.a \
-	$(GROAD_HOST_DIR)/build/libgroadwindow.a \
-	$(GROAD_HOST_DIR)/build/libmygpubackend.a
+GROAD_DRIVER := $(GROAD_HOST_DIR)/build/libgroadumd.so
+GROAD_GL1 := $(GROAD_HOST_DIR)/build/libgroadgl1.so
 ifeq ($(GROAD_TANG_LIVE),Y)
 ifneq ($(GROAD_BACKEND),fpga)
 $(error GROAD_TANG_LIVE requires the real fpga renderer)
@@ -237,17 +229,13 @@ GROAD_BACKEND_CPPFLAGS += -pthread
 GROAD_LFLAGS += -pthread
 ifeq ($(GROAD_TANG_DMABUF),Y)
 ifeq ($(GROAD_TANG_READ_STREAM),Y)
-ifeq ($(GROAD_TANG_UPLOAD_BATCH),Y)
-GROAD_STATIC_LIBS += $(GROAD_HOST_DIR)/build/libtaauuploadbatch.a
-else
-GROAD_STATIC_LIBS += $(GROAD_HOST_DIR)/build/libtaaureadstream.a
-endif
+GROAD_TANG_LIBS += $(GROAD_HOST_DIR)/build/libtaaureadstream.a
 GROAD_BACKEND_CPPFLAGS += -DGROAD_TANG_READ_STREAM
 else ifeq ($(GROAD_TANG_HOST_BURST),Y)
-GROAD_STATIC_LIBS += $(GROAD_HOST_DIR)/build/libtaauhostburst.a
+GROAD_TANG_LIBS += $(GROAD_HOST_DIR)/build/libtaauhostburst.a
 GROAD_BACKEND_CPPFLAGS += -DGROAD_TANG_HOST_BURST
 else
-GROAD_STATIC_LIBS += $(GROAD_HOST_DIR)/build/libtaaudmabuf.a
+GROAD_TANG_LIBS += $(GROAD_HOST_DIR)/build/libtaaudmabuf.a
 endif
 GROAD_BACKEND_CPPFLAGS += -DGROAD_TANG_DMABUF
 else
@@ -255,14 +243,14 @@ ifeq ($(GROAD_TANG_READ_BATCH),Y)
 ifeq ($(GROAD_TANG_BULK),Y)
 $(error GROAD_TANG_READ_BATCH and GROAD_TANG_BULK require different firmware and cannot be combined)
 endif
-GROAD_STATIC_LIBS += $(GROAD_HOST_DIR)/build/libtaaureadbatch.a
+GROAD_TANG_LIBS += $(GROAD_HOST_DIR)/build/libtaaureadbatch.a
 GROAD_BACKEND_CPPFLAGS += -DGROAD_TANG_READ_BATCH
 else
 ifeq ($(GROAD_TANG_BULK),Y)
-GROAD_STATIC_LIBS += $(GROAD_HOST_DIR)/build/libtaaubulk.a
+GROAD_TANG_LIBS += $(GROAD_HOST_DIR)/build/libtaaubulk.a
 GROAD_BACKEND_CPPFLAGS += -DGROAD_TANG_BULK
 endif
-GROAD_STATIC_LIBS += $(GROAD_HOST_DIR)/build/libtaaulive.a
+GROAD_TANG_LIBS += $(GROAD_HOST_DIR)/build/libtaaulive.a
 endif
 endif
 endif
@@ -1055,12 +1043,12 @@ GL_OBJS += vid_sgl.o sdl_common.o
 CL_CPPFLAGS += $(SDL_CFLAGS)
 CL_LFLAGS += $(SDL_LFLAGS)
 else ifeq ($(VID_TARGET),groad)
-GL_OBJS += vid_groad.o groad_gl1_compat.o
+GL_OBJS += vid_groad.o
 ifeq ($(GROAD_TANG_LIVE),Y)
 GL_OBJS += groad_tang_present.o groad_tang_capture.o
 endif
 CL_CPPFLAGS += -DGROAD_GL -iquote $(GROAD_HOST_DIR) $(GROAD_CFLAGS) $(GROAD_BACKEND_CPPFLAGS)
-GL_LFLAGS += $(GROAD_STATIC_LIBS) $(GROAD_LFLAGS)
+GL_LFLAGS += $(GROAD_TANG_LIBS) $(GROAD_GL1) $(GROAD_DRIVER) $(GROAD_LFLAGS)
 else ifeq ($(VID_TARGET),atari)
 CL_OBJS += vid_atari.o vid_atari_asm.o
 SW_OBJS += vid_atari.o vid_atari_asm.o
@@ -1173,7 +1161,7 @@ ALL_QWSV_LFLAGS += $(patsubst %,-l%,$(ALL_QWSV_LIBS))
 # ============================================================================
 
 ifeq ($(VID_TARGET),groad)
-$(BIN_DIR)/tyr-glquake$(EXT): $(GROAD_STATIC_LIBS)
+$(BIN_DIR)/tyr-glquake$(EXT) $(BIN_DIR)/tyr-glqwcl$(EXT): $(GROAD_TANG_LIBS) $(GROAD_GL1) $(GROAD_DRIVER)
 endif
 
 $(BIN_DIR)/tyr-quake$(EXT):	$(patsubst %,$(NQSWDIR)/%,$(ALL_NQSW_OBJS))

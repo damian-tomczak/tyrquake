@@ -1096,8 +1096,13 @@ SCR_ScreenShot_f(void)
     buffer[15] = glheight >> 8;
     buffer[16] = 24;		// pixel size
 
+    /* The TGA contains tightly packed RGB rows, even at odd window widths. */
+    GLint pack_alignment;
+    glGetIntegerv(GL_PACK_ALIGNMENT, &pack_alignment);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
     glReadPixels(glx, gly, glwidth, glheight, GL_RGB, GL_UNSIGNED_BYTE,
 		 buffer + 18);
+    glPixelStorei(GL_PACK_ALIGNMENT, pack_alignment);
 
     // swap rgb to bgr
     c = 18 + glwidth * glheight * 3;

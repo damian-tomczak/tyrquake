@@ -5,6 +5,8 @@
 #include "taau_geometry.h"
 
 struct groad_tang_present;
+struct groad_gl1_tang_ops;
+extern const struct groad_gl1_tang_ops groad_tang_present_ops;
 
 /* KU5P renders 640x360; Tang always produces a 1280x720 Wayland surface. */
 int groad_tang_output_size(int *width, int *height);

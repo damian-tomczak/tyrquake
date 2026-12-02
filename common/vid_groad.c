@@ -257,7 +257,12 @@ qboolean VID_SetMode(const qvidmode_t *mode, const byte *palette)
                   strerror(errno));
     }
 #endif
-    if (groad_gl1_attach(groad_context, groad_window) != 0) {
+#ifdef GROAD_TANG_LIVE
+    int attach_rc = groad_gl1_attach_tang(groad_context, groad_window, &groad_tang_present_ops);
+#else
+    int attach_rc = groad_gl1_attach(groad_context, groad_window);
+#endif
+    if (attach_rc != 0) {
         Sys_Error("VID_SetMode: could not attach OpenGL compatibility layer");
     }
 

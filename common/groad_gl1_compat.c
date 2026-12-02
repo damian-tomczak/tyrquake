@@ -1,10 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
 #include "groad_gl1_compat.h"
+#include "groad_gl1_lighting_dispatch.h"
 
 #include "groad_umd.h"
-#ifdef GROAD_TANG_LIVE
-#include "groad_tang_present.h"
-#endif
 
 #include <GL/gl.h>
 
@@ -35,26 +33,56 @@ struct taau_capture {
     struct taau_camera current, previous;
 };
 
+/* A draw only needs primitive assembly here when colors depend on the face
+ * or on the provoking vertex. Smooth, one-sided lighting can stream directly. */
+struct lit_vertex {
+    GLfloat position[3], clip[4], uv[2];
+    GLubyte rgba[2][4];
+};
+
+struct lit_primitive {
+    uint32_t operands[GROAD_LIGHT_PACKET_WORDS];
+    GLenum mode;
+    GLfloat mv[16], projection[16], normal_matrix[12];
+    struct lit_vertex vertices[4];
+    unsigned count;
+    bool reverse_strip, assemble, packet_ready;
+};
+
+struct gl1_pixel_pack {
+    GLint alignment, row_length, skip_rows, skip_pixels;
+    GLint swap_bytes, lsb_first;
+};
+
 struct groad_gl1_state {
     struct groad_context *ctx;
     struct groad_window *window;
     struct groad_framebuffer framebuffer;
     GLenum error;
+    int lighting_errno;
     GLbitfield enabled;
+    struct gl1_lighting_state lighting;
+    struct lit_primitive lit;
+    GLfloat uv[2];
+    bool in_begin;
+    GLenum front_face;
     GLenum shade_model;
     GLenum cull_face;
     GLenum draw_buffer;
     GLenum read_buffer;
+    struct gl1_pixel_pack pack;
     bool frame_active;
     bool test_framebuffer;
     bool test_frame_ready;
     unsigned frame_count;
     bool scene_capture;
+    bool readback_current;
+    uint64_t test_completed_submissions;
+    bool software;
     int viewport[4];
     struct taau_capture taau;
-#ifdef GROAD_TANG_LIVE
+    const struct groad_gl1_tang_ops *tang_ops;
     struct groad_tang_present *tang;
-#endif
 };
 
 enum {
@@ -66,11 +94,15 @@ enum {
     ENABLE_TEXTURE_2D = 1u << 5,
 };
 
+static bool gl1_sync_readback(void);
+
 static struct groad_gl1_state gl1 = {
-    .shade_model = GL_FLAT,
-    .cull_face = GL_FRONT,
+    .shade_model = GL_SMOOTH,
+    .front_face = GL_CCW,
+    .cull_face = GL_BACK,
     .draw_buffer = GL_BACK,
     .read_buffer = GL_BACK,
+    .pack.alignment = 4,
 };
 
 static int taau_unsigned_env(const char *name, unsigned fallback,
@@ -312,15 +344,15 @@ static void taau_finish_frame(void)
 
 static int begin_frame_drawing(void)
 {
+    gl1.lighting_errno = 0;
+    gl1.readback_current = false;
     taau_begin_frame();
     gl1.scene_capture = false;
-#ifdef GROAD_BACKEND_SOFTWARE
-    if (!gl1.taau.recording) {
+    if (gl1.software && !gl1.taau.recording) {
         groad_context_begin_software_draw(gl1.ctx);
         groad_bind_framebuffer(gl1.ctx, &gl1.framebuffer);
         return 0;
     }
-#endif
     groad_context_begin_build(gl1.ctx);
     if (groad_context_begin_scene(gl1.ctx) != 0) {
         int saved_errno = errno;
@@ -339,19 +371,24 @@ static int finish_frame_drawing(void)
         int saved_errno = errno;
         groad_context_end_build(gl1.ctx);
         gl1.scene_capture = false;
+        if (gl1.lighting_errno) {
+            errno = gl1.lighting_errno;
+            return -1; /* Never submit a frame with missing lit vertices. */
+        }
         errno = saved_errno;
         if (rc == 0)
             rc = taau_save_frame();
-#ifdef GROAD_BACKEND_SOFTWARE
         /* Replay must not replace the live game's textures and matrices. */
-        if (rc == 0)
+        if (rc == 0 && gl1.software)
             rc = groad_context_render_captured_reference(gl1.ctx, &gl1.framebuffer);
-#endif
         return rc;
     }
-#ifdef GROAD_BACKEND_SOFTWARE
-    groad_context_end_software_draw(gl1.ctx);
-#endif
+    if (gl1.software)
+        groad_context_end_software_draw(gl1.ctx);
+    if (gl1.lighting_errno) {
+        errno = gl1.lighting_errno;
+        return -1;
+    }
     return 0;
 }
 
@@ -361,6 +398,17 @@ static void set_error(GLenum error)
         gl1.error = error;
     }
 }
+
+static bool outside_begin(void)
+{
+    if (gl1.in_begin) {
+        set_error(GL_INVALID_OPERATION);
+        return false;
+    }
+    return true;
+}
+
+#include "groad_gl1_lighting_api.inc"
 
 static uint8_t float_to_unorm8(GLfloat value)
 {
@@ -442,18 +490,36 @@ int groad_gl1_attach(struct groad_context *ctx, struct groad_window *window)
         errno = EINVAL;
         return -1;
     }
-#ifdef GROAD_TANG_LIVE
-    groad_tang_present_destroy(gl1.tang);
-#endif
+    if (gl1.tang)
+        gl1.tang_ops->destroy(gl1.tang);
     free(gl1.taau.directory);
     memset(&gl1, 0, sizeof(gl1));
     gl1.ctx = ctx;
+    gl1.software = !groad_context_uses_fpga(ctx);
     gl1.window = window;
-    gl1.shade_model = GL_FLAT;
-    gl1.cull_face = GL_FRONT;
+    gl1_lighting_init(&gl1.lighting);
+    gl1.front_face = GL_CCW;
+    gl1.shade_model = GL_SMOOTH;
+    gl1.cull_face = GL_BACK;
     gl1.draw_buffer = GL_BACK;
     gl1.read_buffer = GL_BACK;
+    gl1.pack.alignment = 4;
     return taau_capture_init();
+}
+
+int groad_gl1_attach_tang(struct groad_context *ctx, struct groad_window *window,
+                          const struct groad_gl1_tang_ops *ops)
+{
+    if (!ctx || !groad_context_uses_fpga(ctx) || !ops || !ops->create ||
+        !ops->begin || !ops->end || !ops->drain || !ops->completed ||
+        !ops->async_enabled || !ops->destroy) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (groad_gl1_attach(ctx, window))
+        return -1;
+    gl1.tang_ops = ops;
+    return 0;
 }
 
 void groad_gl1_detach(void)
@@ -466,13 +532,11 @@ void groad_gl1_detach(void)
             (void)groad_context_end_scene(gl1.ctx);
             groad_context_end_build(gl1.ctx);
         }
-#ifndef GROAD_TANG_LIVE
-        groad_window_cancel_frame(gl1.window, &gl1.framebuffer);
-#endif
+        if (!gl1.tang_ops)
+            groad_window_cancel_frame(gl1.window, &gl1.framebuffer);
     }
-#ifdef GROAD_TANG_LIVE
-    groad_tang_present_destroy(gl1.tang);
-#endif
+    if (gl1.tang)
+        gl1.tang_ops->destroy(gl1.tang);
     free(gl1.taau.directory);
     memset(&gl1, 0, sizeof(gl1));
 }
@@ -486,22 +550,18 @@ int groad_gl1_begin_frame(int width, int height)
     }
 
     memset(&gl1.framebuffer, 0, sizeof(gl1.framebuffer));
-#ifdef GROAD_TANG_LIVE
-    if (!gl1.tang && groad_tang_present_create(&gl1.tang, gl1.ctx,
-            gl1.window, (unsigned)width, (unsigned)height) != 0)
-        return -1;
-    if (groad_tang_present_begin(gl1.tang, &gl1.framebuffer) != 0)
-        return -1;
-#else
-    if (groad_context_begin_window_frame(gl1.ctx, gl1.window,
-                                         &gl1.framebuffer) != 0) {
+    if (gl1.tang_ops) {
+        if (!gl1.tang && gl1.tang_ops->create(&gl1.tang, gl1.ctx, gl1.window,
+                                              (unsigned)width, (unsigned)height) != 0)
+            return -1;
+        if (gl1.tang_ops->begin(gl1.tang, &gl1.framebuffer) != 0)
+            return -1;
+    } else if (groad_context_begin_window_frame(gl1.ctx, gl1.window, &gl1.framebuffer) != 0) {
         return -1;
     }
-#endif
     if (begin_frame_drawing() != 0) {
-#ifndef GROAD_TANG_LIVE
-        groad_window_cancel_frame(gl1.window, &gl1.framebuffer);
-#endif
+        if (!gl1.tang_ops)
+            groad_window_cancel_frame(gl1.window, &gl1.framebuffer);
         memset(&gl1.framebuffer, 0, sizeof(gl1.framebuffer));
         return -1;
     }
@@ -522,43 +582,33 @@ int groad_gl1_end_frame(void)
         return -1;
     }
     rc = finish_frame_drawing();
-#ifdef GROAD_TANG_LIVE
-    if (rc == 0)
-        rc = groad_tang_present_end(gl1.tang, &gl1.framebuffer,
-                                     (uint64_t)gl1.frame_count + 1u);
-#elif defined(GROAD_BACKEND_SOFTWARE)
-    if (rc == 0)
-        rc = groad_context_frame_ready(gl1.ctx, &gl1.framebuffer);
-    if (rc == 0) {
-        groad_context_submit_frame(gl1.ctx, gl1.window);
+    if (gl1.tang_ops) {
+        if (rc == 0)
+            rc = gl1.tang_ops->end(gl1.tang, &gl1.framebuffer, (uint64_t)gl1.frame_count + 1);
+    } else if (gl1.software) {
+        if (rc == 0)
+            rc = groad_context_frame_ready(gl1.ctx, &gl1.framebuffer);
+        if (rc == 0)
+            groad_context_submit_frame(gl1.ctx, gl1.window);
+        else
+            groad_window_cancel_frame(gl1.window, &gl1.framebuffer);
+    } else if (rc == 0) {
+        rc = groad_context_present_captured_scene(gl1.ctx, gl1.window, &gl1.framebuffer);
     } else {
         groad_window_cancel_frame(gl1.window, &gl1.framebuffer);
     }
-#else
-    if (rc == 0) {
-        rc = groad_context_present_captured_scene(
-            gl1.ctx, gl1.window, &gl1.framebuffer);
-    } else {
-        groad_window_cancel_frame(gl1.window, &gl1.framebuffer);
-    }
-#endif
     gl1.frame_active = false;
     memset(&gl1.framebuffer, 0, sizeof(gl1.framebuffer));
     if (rc == 0) {
         taau_finish_frame();
         ++gl1.frame_count;
-#if defined(GROAD_BACKEND_SOFTWARE)
-        groad_context_finish_frame(gl1.ctx, gl1.frame_count);
-#elif defined(GROAD_TANG_LIVE)
-        if (groad_tang_present_async_enabled(gl1.tang)) {
+        if (gl1.tang_ops && gl1.tang_ops->async_enabled(gl1.tang)) {
             const uint64_t limit = groad_context_submission_limit(gl1.ctx);
-            if (limit && gl1.frame_count >= limit) {
-                rc = groad_tang_present_drain(gl1.tang);
-            }
-        } else {
+            if (limit && gl1.frame_count >= limit)
+                rc = gl1.tang_ops->drain(gl1.tang);
+        } else if (gl1.software || gl1.tang_ops) {
             groad_context_finish_frame(gl1.ctx, gl1.frame_count);
         }
-#endif
         if (rc == 0 && groad_context_should_stop(gl1.ctx)) {
             groad_window_set_should_close(gl1.window, true);
         }
@@ -578,21 +628,15 @@ unsigned groad_gl1_frame_count(void)
 
 int groad_gl1_drain(void)
 {
-#ifdef GROAD_TANG_LIVE
-    if (gl1.tang) {
-        return groad_tang_present_drain(gl1.tang);
-    }
-#endif
+    if (gl1.tang)
+        return gl1.tang_ops->drain(gl1.tang);
     return 0;
 }
 
 unsigned groad_gl1_presented_frame_count(void)
 {
-#ifdef GROAD_TANG_LIVE
-    if (groad_tang_present_async_enabled(gl1.tang)) {
-        return (unsigned)groad_tang_present_completed(gl1.tang);
-    }
-#endif
+    if (gl1.tang && gl1.tang_ops->async_enabled(gl1.tang))
+        return (unsigned)gl1.tang_ops->completed(gl1.tang);
     return gl1.frame_count;
 }
 
@@ -608,15 +652,21 @@ int groad_gl1_attach_test_framebuffer(
         errno = EINVAL;
         return -1;
     }
+    if (gl1.tang)
+        gl1.tang_ops->destroy(gl1.tang);
     free(gl1.taau.directory);
     memset(&gl1, 0, sizeof(gl1));
     gl1.ctx = ctx;
+    gl1.software = !groad_context_uses_fpga(ctx);
     gl1.framebuffer = *fb;
     gl1.test_framebuffer = true;
-    gl1.shade_model = GL_FLAT;
-    gl1.cull_face = GL_FRONT;
+    gl1_lighting_init(&gl1.lighting);
+    gl1.front_face = GL_CCW;
+    gl1.shade_model = GL_SMOOTH;
+    gl1.cull_face = GL_BACK;
     gl1.draw_buffer = GL_BACK;
     gl1.read_buffer = GL_BACK;
+    gl1.pack.alignment = 4;
     return taau_capture_init();
 }
 
@@ -647,15 +697,12 @@ int groad_gl1_execute_test_frame(void)
         errno = EINVAL;
         return -1;
     }
+    /* Materialize a clear-only frame too; no drawable primitive is needed. */
+    if (!gl1.software && !gl1_sync_readback())
+        return -1;
     rc = finish_frame_drawing();
-#ifdef GROAD_BACKEND_SOFTWARE
-    if (rc == 0)
+    if (rc == 0 && gl1.software)
         rc = groad_context_frame_ready(gl1.ctx, &gl1.framebuffer);
-#else
-    if (rc == 0) {
-        rc = groad_context_render_captured_scene(gl1.ctx, &gl1.framebuffer);
-    }
-#endif
     gl1.frame_active = false;
     gl1.test_frame_ready = false;
     if (rc == 0) {
@@ -728,6 +775,8 @@ int groad_gl1_tex_image_2d_indexed8(
 
 void glViewport(GLint x, GLint y, GLsizei width, GLsizei height)
 {
+    if (!outside_begin())
+        return;
     GLint top_y;
 
     if (width < 0 || height < 0) {
@@ -758,11 +807,14 @@ void glClearColor(GLclampf red, GLclampf green, GLclampf blue, GLclampf alpha)
 
 void glClear(GLbitfield mask)
 {
+    if (!outside_begin())
+        return;
     if ((mask & ~(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)) != 0) {
         set_error(GL_INVALID_VALUE);
         return;
     }
     if (gl1.ctx && mask != 0) {
+        gl1.readback_current = false;
         groad_clear_buffers(gl1.ctx,
                             (mask & GL_COLOR_BUFFER_BIT) != 0,
                             (mask & GL_DEPTH_BUFFER_BIT) != 0);
@@ -771,6 +823,8 @@ void glClear(GLbitfield mask)
 
 void glMatrixMode(GLenum mode)
 {
+    if (!outside_begin())
+        return;
     if (!gl1.ctx) {
         return;
     }
@@ -785,6 +839,8 @@ void glMatrixMode(GLenum mode)
 
 void glLoadIdentity(void)
 {
+    if (!outside_begin())
+        return;
     if (gl1.ctx) {
         groadLoadIdentity(gl1.ctx);
     }
@@ -792,6 +848,8 @@ void glLoadIdentity(void)
 
 void glPushMatrix(void)
 {
+    if (!outside_begin())
+        return;
     if (gl1.ctx) {
         groadPushMatrix(gl1.ctx);
     }
@@ -799,6 +857,8 @@ void glPushMatrix(void)
 
 void glPopMatrix(void)
 {
+    if (!outside_begin())
+        return;
     if (gl1.ctx) {
         groadPopMatrix(gl1.ctx);
     }
@@ -806,27 +866,123 @@ void glPopMatrix(void)
 
 void glLoadMatrixf(const GLfloat *m)
 {
+    if (!outside_begin())
+        return;
     if (gl1.ctx && m) {
         groadLoadMatrixf(gl1.ctx, m);
     }
 }
 
+static GLint *pack_parameter(GLenum name)
+{
+    switch (name) {
+    case GL_PACK_ALIGNMENT:   return &gl1.pack.alignment;
+    case GL_PACK_ROW_LENGTH:  return &gl1.pack.row_length;
+    case GL_PACK_SKIP_ROWS:   return &gl1.pack.skip_rows;
+    case GL_PACK_SKIP_PIXELS: return &gl1.pack.skip_pixels;
+    case GL_PACK_SWAP_BYTES:  return &gl1.pack.swap_bytes;
+    case GL_PACK_LSB_FIRST:   return &gl1.pack.lsb_first;
+    default:                  return NULL;
+    }
+}
+
+/* Shared query path keeps vector lengths and GL integer color conversion
+ * identical across the four glGet entry points. */
+static unsigned query_state(GLenum pname, GLfloat values[16], bool *normalized)
+{
+    *normalized = false;
+    if (!outside_begin() || !gl1.ctx)
+        return 0;
+    GLint *pack = pack_parameter(pname);
+    if (pack) {
+        values[0] = (GLfloat)*pack;
+        return 1;
+    }
+    unsigned n = gl1_lighting_query(pname, values, normalized);
+    if (n)
+        return n;
+    switch (pname) {
+    case GL_MODELVIEW_MATRIX:
+    case GL_PROJECTION_MATRIX:
+        groadGetFloatv(gl1.ctx, pname == GL_MODELVIEW_MATRIX ?
+                       GROAD_MODELVIEW_MATRIX : GROAD_PROJECTION_MATRIX, values);
+        return 16;
+    case GL_SHADE_MODEL: values[0] = gl1.shade_model; break;
+    case GL_FRONT_FACE: values[0] = gl1.front_face; break;
+    case GL_CULL_FACE_MODE: values[0] = gl1.cull_face; break;
+    case GL_MAX_TEXTURE_SIZE: values[0] = 1024; break;
+    case GL_MAX_TEXTURE_UNITS: values[0] = 1; break;
+    default:
+        if (cap_bit(pname)) {
+            values[0] = (gl1.enabled & cap_bit(pname)) != 0;
+            break;
+        }
+        set_error(GL_INVALID_ENUM);
+        return 0;
+    }
+    return 1;
+}
+
 void glGetFloatv(GLenum pname, GLfloat *params)
 {
-    if (!gl1.ctx || !params) {
-        return;
+    GLfloat values[16];
+    bool normalized;
+    if (params) {
+        unsigned n = query_state(pname, values, &normalized);
+        memcpy(params, values, n * sizeof(*values));
     }
-    if (pname == GL_MODELVIEW_MATRIX) {
-        groadGetFloatv(gl1.ctx, GROAD_MODELVIEW_MATRIX, params);
-    } else if (pname == GL_PROJECTION_MATRIX) {
-        groadGetFloatv(gl1.ctx, GROAD_PROJECTION_MATRIX, params);
-    } else {
-        set_error(GL_INVALID_ENUM);
+}
+
+void glGetIntegerv(GLenum pname, GLint *params)
+{
+    GLfloat values[16];
+    bool normalized;
+    if (params) {
+        /* Large row lengths and offsets must survive an integer query exactly. */
+        GLint *pack = pack_parameter(pname);
+        if (pack) {
+            if (outside_begin() && gl1.ctx)
+                *params = *pack;
+            return;
+        }
+        unsigned n = query_state(pname, values, &normalized);
+        for (unsigned i = 0; i < n; ++i)
+            params[i] = gl1_query_integer(values[i], normalized);
+    }
+}
+
+void glGetBooleanv(GLenum pname, GLboolean *params)
+{
+    GLfloat values[16];
+    bool normalized;
+    if (params) {
+        unsigned n = query_state(pname, values, &normalized);
+        for (unsigned i = 0; i < n; ++i)
+            params[i] = values[i] != 0;
+    }
+}
+
+void glGetDoublev(GLenum pname, GLdouble *params)
+{
+    GLfloat values[16];
+    bool normalized;
+    if (params) {
+        GLint *pack = pack_parameter(pname);
+        if (pack) {
+            if (outside_begin() && gl1.ctx)
+                *params = *pack;
+            return;
+        }
+        unsigned n = query_state(pname, values, &normalized);
+        for (unsigned i = 0; i < n; ++i)
+            params[i] = values[i];
     }
 }
 
 void glScalef(GLfloat x, GLfloat y, GLfloat z)
 {
+    if (!outside_begin())
+        return;
     if (gl1.ctx) {
         groadScalef(gl1.ctx, x, y, z);
     }
@@ -835,6 +991,8 @@ void glScalef(GLfloat x, GLfloat y, GLfloat z)
 void glFrustum(GLdouble left, GLdouble right, GLdouble bottom, GLdouble top,
                GLdouble near_value, GLdouble far_value)
 {
+    if (!outside_begin())
+        return;
     if (gl1.ctx) {
         groadFrustum(gl1.ctx, left, right, bottom, top,
                      near_value, far_value);
@@ -844,6 +1002,8 @@ void glFrustum(GLdouble left, GLdouble right, GLdouble bottom, GLdouble top,
 void glOrtho(GLdouble left, GLdouble right, GLdouble bottom, GLdouble top,
              GLdouble near_value, GLdouble far_value)
 {
+    if (!outside_begin())
+        return;
     if (gl1.ctx) {
         groadOrtho(gl1.ctx, left, right, bottom, top,
                    near_value, far_value);
@@ -852,6 +1012,8 @@ void glOrtho(GLdouble left, GLdouble right, GLdouble bottom, GLdouble top,
 
 void glTranslatef(GLfloat x, GLfloat y, GLfloat z)
 {
+    if (!outside_begin())
+        return;
     if (gl1.ctx) {
         groadTranslatef(gl1.ctx, x, y, z);
     }
@@ -859,8 +1021,20 @@ void glTranslatef(GLfloat x, GLfloat y, GLfloat z)
 
 void glRotatef(GLfloat angle, GLfloat x, GLfloat y, GLfloat z)
 {
+    if (!outside_begin())
+        return;
     if (gl1.ctx) {
         groadRotatef(gl1.ctx, angle, x, y, z);
+    }
+}
+
+static void lighting_failed(void)
+{
+    if (!gl1.lighting_errno) {
+        gl1.lighting_errno = errno ? errno : EIO;
+        set_error(GL_INVALID_OPERATION);
+        fprintf(stderr, "GROAD vertex lighting failed: %s\n",
+                strerror(gl1.lighting_errno));
     }
 }
 
@@ -868,35 +1042,193 @@ void glBegin(GLenum mode)
 {
     enum groad_primitive primitive;
 
-    if (!gl1.ctx) {
+    if (!gl1.ctx || !outside_begin())
         return;
-    }
     if (!map_primitive(mode, &primitive)) {
         set_error(GL_INVALID_ENUM);
         return;
     }
+    gl1.in_begin = true;
+    if (gl1.lighting.enabled) {
+        struct lit_primitive *lit = &gl1.lit;
+        lit->packet_ready = false;
+        lit->mode = mode;
+        lit->count = 0;
+        lit->reverse_strip = false;
+        lit->assemble = gl1.lighting.two_side || gl1.shade_model == GL_FLAT ||
+                        (gl1.enabled & ENABLE_CULL_FACE);
+        groadGetFloatv(gl1.ctx, GROAD_MODELVIEW_MATRIX, lit->mv);
+        gl1_normal_matrix(lit->mv, lit->normal_matrix);
+        if (lit->assemble) {
+            groadGetFloatv(gl1.ctx, GROAD_PROJECTION_MATRIX, lit->projection);
+            primitive = GROAD_TRIANGLES;
+        }
+    }
     groadBegin(gl1.ctx, primitive);
+}
+
+static void set_vertex_color(const GLfloat rgba[4])
+{
+    groadColor4ub(gl1.ctx, float_to_unorm8(rgba[0]), float_to_unorm8(rgba[1]),
+                  float_to_unorm8(rgba[2]), float_to_unorm8(rgba[3]));
 }
 
 void glEnd(void)
 {
-    if (gl1.ctx) {
-        groadEnd(gl1.ctx);
+    if (!gl1.ctx)
+        return;
+    if (!gl1.in_begin) {
+        set_error(GL_INVALID_OPERATION);
+        return;
+    }
+    groadEnd(gl1.ctx);
+    gl1.readback_current = false;
+    gl1.in_begin = false;
+    if (gl1.lighting.enabled) {
+        /* Emitting lit vertices updates backend attributes. GL current color
+         * and texcoords still belong to the application, even for a partial
+         * primitive or when the next draw turns lighting off. */
+        set_vertex_color(gl1.lighting.current_color);
+        if (gl1.lit.assemble)
+            groadTexCoord2f(gl1.ctx, gl1.uv[0], gl1.uv[1]);
     }
 }
 
-void glVertex2f(GLfloat x, GLfloat y)
+static void emit_lit_triangle(const struct lit_vertex *a, const struct lit_vertex *b,
+                              const struct lit_vertex *c, const struct lit_vertex *provoking)
 {
-    if (gl1.ctx) {
-        groadVertex3f(gl1.ctx, x, y, 0.0f);
+    bool back = false;
+    if (gl1.lighting.two_side || (gl1.enabled & ENABLE_CULL_FACE)) {
+        /* det(x,y,w) has the winding of the surviving clipped polygon. This
+         * avoids dividing by zero or reversing the face at the eye plane. */
+        const double ax = a->clip[0], ay = a->clip[1], aw = a->clip[3];
+        const double bx = b->clip[0], by = b->clip[1], bw = b->clip[3];
+        const double cx = c->clip[0], cy = c->clip[1], cw = c->clip[3];
+        double area = ax * (by * cw - bw * cy) + ay * (bw * cx - bx * cw) +
+                      aw * (bx * cy - by * cx);
+        back = gl1.front_face == GL_CCW ? area < 0 : area > 0;
+        if ((gl1.enabled & ENABLE_CULL_FACE) &&
+            (gl1.cull_face == GL_FRONT_AND_BACK || gl1.cull_face == (back ? GL_BACK : GL_FRONT)))
+            return;
     }
+    unsigned side = gl1.lighting.two_side && back;
+    const struct lit_vertex *vertices[] = {a, b, c};
+    for (unsigned i = 0; i < 3; ++i) {
+        const struct lit_vertex *v = vertices[i];
+        const GLubyte *rgba = (gl1.shade_model == GL_FLAT ? provoking : v)->rgba[side];
+        groadColor4ub(gl1.ctx, rgba[0], rgba[1], rgba[2], rgba[3]);
+        groadTexCoord2f(gl1.ctx, v->uv[0], v->uv[1]);
+        groadVertex3f(gl1.ctx, v->position[0], v->position[1], v->position[2]);
+    }
+}
+
+static void assemble_lit_vertex(const GLfloat obj[4], const GLfloat eye[4],
+                                GLubyte rgba[2][4])
+{
+    struct lit_primitive *lit = &gl1.lit;
+    struct lit_vertex *v = lit->vertices;
+    struct lit_vertex *current = &v[lit->count++];
+    memcpy(current->position, obj, sizeof(current->position));
+    memcpy(current->uv, gl1.uv, sizeof(current->uv));
+    if (gl1.lighting.two_side || (gl1.enabled & ENABLE_CULL_FACE))
+        gl1_transform_position(lit->projection, eye, current->clip);
+    memcpy(current->rgba[0], rgba[0], 4);
+    if (gl1.lighting.two_side)
+        memcpy(current->rgba[1], rgba[1], 4);
+    if (lit->count < 3)
+        return;
+    switch (lit->mode) {
+    case GL_QUADS:
+        if (lit->count < 4)
+            return;
+        emit_lit_triangle(&v[0], &v[1], &v[2], &v[3]);
+        emit_lit_triangle(&v[0], &v[2], &v[3], &v[3]);
+        lit->count = 0;
+        break;
+    case GL_TRIANGLES:
+        emit_lit_triangle(&v[0], &v[1], &v[2], &v[2]);
+        lit->count = 0;
+        break;
+    case GL_TRIANGLE_STRIP:
+        if (lit->reverse_strip)
+            emit_lit_triangle(&v[1], &v[0], &v[2], &v[2]);
+        else
+            emit_lit_triangle(&v[0], &v[1], &v[2], &v[2]);
+        lit->reverse_strip = !lit->reverse_strip;
+        v[0] = v[1];
+        v[1] = v[2];
+        lit->count = 2;
+        break;
+    default: /* Triangle fan or convex polygon. Only a polygon uses vertex 0 for flat shading. */
+        emit_lit_triangle(&v[0], &v[1], &v[2], lit->mode == GL_POLYGON ? &v[0] : &v[2]);
+        v[1] = v[2];
+        lit->count = 2;
+        break;
+    }
+}
+
+/* The RTL fixture uses software rasterization while sending lighting packets
+ * through the KU5P dispatch. Normal contexts use their selected backend. */
+static bool use_software_lighting(void)
+{
+#ifdef GROAD_GL1_RTL_LIGHTING
+    return false;
+#else
+    return gl1.software;
+#endif
+}
+
+static int shade_lit_vertex(const GLfloat eye[4], const GLfloat normal[3],
+                            bool back, GLubyte rgba[4])
+{
+    if (use_software_lighting()) {
+        GLfloat color[4];
+        gl1_light_vertex(&gl1.lighting, eye, normal, back, color);
+        for (unsigned i = 0; i < 4; ++i)
+            rgba[i] = (GLubyte)lrintf(color[i] * 255.0f);
+        return 0;
+    }
+    return gl1_shade_vertex(gl1.ctx, gl1.lit.operands, &gl1.lighting,
+                            eye, normal, back, rgba);
 }
 
 void glVertex3f(GLfloat x, GLfloat y, GLfloat z)
 {
-    if (gl1.ctx) {
-        groadVertex3f(gl1.ctx, x, y, z);
+    if (!gl1.in_begin)
+        return;
+    if (gl1.lighting.enabled) {
+        if (gl1.lighting_errno)
+            return;
+        if (!gl1.lit.packet_ready) {
+            if (!use_software_lighting() &&
+                gl1_prepare_lighting(gl1.lit.operands, &gl1.lighting) != 0) {
+                lighting_failed();
+                return;
+            }
+            gl1.lit.packet_ready = true;
+        }
+        const GLfloat obj[4] = {x, y, z, 1};
+        GLfloat eye[4], normal[3];
+        GLubyte rgba[2][4];
+        gl1_transform_position(gl1.lit.mv, obj, eye);
+        gl1_transform_normal(gl1.lit.normal_matrix, gl1.lighting.normal, obj, normal);
+        if (shade_lit_vertex(eye, normal, false, rgba[0]) ||
+            (gl1.lighting.two_side && shade_lit_vertex(eye, normal, true, rgba[1]))) {
+            lighting_failed();
+            return;
+        }
+        if (gl1.lit.assemble) {
+            assemble_lit_vertex(obj, eye, rgba);
+            return;
+        }
+        groadColor4ub(gl1.ctx, rgba[0][0], rgba[0][1], rgba[0][2], rgba[0][3]);
     }
+    groadVertex3f(gl1.ctx, x, y, z);
+}
+
+void glVertex2f(GLfloat x, GLfloat y)
+{
+    glVertex3f(x, y, 0);
 }
 
 void glVertex3fv(const GLfloat *v)
@@ -906,47 +1238,56 @@ void glVertex3fv(const GLfloat *v)
     }
 }
 
-void glColor3f(GLfloat red, GLfloat green, GLfloat blue)
-{
-    if (gl1.ctx) {
-        groadColor4ub(gl1.ctx, float_to_unorm8(red),
-                      float_to_unorm8(green), float_to_unorm8(blue), 255);
-    }
-}
-
 void glColor4f(GLfloat red, GLfloat green, GLfloat blue, GLfloat alpha)
 {
     if (gl1.ctx) {
-        groadColor4ub(gl1.ctx, float_to_unorm8(red),
-                      float_to_unorm8(green), float_to_unorm8(blue),
-                      float_to_unorm8(alpha));
+        gl1_lighting_color(red, green, blue, alpha);
+        set_vertex_color(gl1.lighting.current_color);
     }
+}
+
+void glColor3f(GLfloat red, GLfloat green, GLfloat blue)
+{
+    glColor4f(red, green, blue, 1);
 }
 
 void glColor4fv(const GLfloat *v)
 {
-    if (v) {
+    if (v)
         glColor4f(v[0], v[1], v[2], v[3]);
+}
+
+void glColor4ub(GLubyte r, GLubyte g, GLubyte b, GLubyte a)
+{
+    if (gl1.ctx) {
+        const GLfloat scale = 1.0f / 255.0f;
+        gl1_lighting_color(r * scale, g * scale, b * scale, a * scale);
+        groadColor4ub(gl1.ctx, r, g, b, a);
     }
+}
+
+void glColor3ub(GLubyte r, GLubyte g, GLubyte b)
+{
+    glColor4ub(r, g, b, 255);
 }
 
 void glColor4ubv(const GLubyte *v)
 {
-    if (gl1.ctx && v) {
-        groadColor4ub(gl1.ctx, v[0], v[1], v[2], v[3]);
-    }
+    if (v)
+        glColor4ub(v[0], v[1], v[2], v[3]);
 }
 
 void glColor3ubv(const GLubyte *v)
 {
-    if (gl1.ctx && v) {
-        groadColor4ub(gl1.ctx, v[0], v[1], v[2], 255);
-    }
+    if (v)
+        glColor4ub(v[0], v[1], v[2], 255);
 }
 
 void glTexCoord2f(GLfloat s, GLfloat t)
 {
     if (gl1.ctx) {
+        gl1.uv[0] = s;
+        gl1.uv[1] = t;
         groadTexCoord2f(gl1.ctx, s, t);
     }
 }
@@ -963,6 +1304,8 @@ void glEnable(GLenum cap)
     enum groad_cap groad_capability;
     GLbitfield bit = cap_bit(cap);
 
+    if (!outside_begin() || gl1_lighting_enable(cap, true))
+        return;
     if (!bit) {
         set_error(GL_INVALID_ENUM);
         return;
@@ -978,6 +1321,8 @@ void glDisable(GLenum cap)
     enum groad_cap groad_capability;
     GLbitfield bit = cap_bit(cap);
 
+    if (!outside_begin() || gl1_lighting_enable(cap, false))
+        return;
     if (!bit) {
         set_error(GL_INVALID_ENUM);
         return;
@@ -992,6 +1337,11 @@ GLboolean glIsEnabled(GLenum cap)
 {
     GLbitfield bit = cap_bit(cap);
 
+    GLboolean enabled;
+    if (!outside_begin())
+        return GL_FALSE;
+    if (gl1_lighting_is_enabled(cap, &enabled))
+        return enabled;
     if (!bit) {
         set_error(GL_INVALID_ENUM);
         return GL_FALSE;
@@ -1092,11 +1442,36 @@ void glTexEnvf(GLenum target, GLenum pname, GLfloat param)
 
 void glPixelStorei(GLenum pname, GLint param)
 {
-    if (gl1.ctx &&
-        groadPixelStorei(gl1.ctx, (enum groad_pixel_store_parameter)pname,
-                         param) != 0) {
-        set_error(GL_INVALID_ENUM);
+    if (!outside_begin() || !gl1.ctx)
+        return;
+    GLint *pack = pack_parameter(pname);
+    if (pack) {
+        if (pname == GL_PACK_SWAP_BYTES || pname == GL_PACK_LSB_FIRST)
+            param = param != 0;
+        else if (param < 0 || (pname == GL_PACK_ALIGNMENT &&
+                 param != 1 && param != 2 && param != 4 && param != 8)) {
+            set_error(GL_INVALID_VALUE);
+            return;
+        }
+        *pack = param;
+    } else if (groadPixelStorei(gl1.ctx, (enum groad_pixel_store_parameter)pname,
+                                param) != 0)
+        set_error(pname == GL_UNPACK_ROW_LENGTH ? GL_INVALID_VALUE : GL_INVALID_ENUM);
+}
+
+void glPixelStoref(GLenum pname, GLfloat param)
+{
+    if (!outside_begin())
+        return;
+    if (pname == GL_PACK_SWAP_BYTES || pname == GL_PACK_LSB_FIRST) {
+        glPixelStorei(pname, param != 0);
+        return;
     }
+    if (!taau_finite_float(param) || (double)param > INT32_MAX || (double)param < INT32_MIN) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    glPixelStorei(pname, (GLint)lroundf(param));
 }
 
 void glTexImage2D(GLenum target, GLint level, GLint internal_format,
@@ -1134,8 +1509,21 @@ void glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
     }
 }
 
+void glFrontFace(GLenum mode)
+{
+    if (!outside_begin())
+        return;
+    if (mode != GL_CW && mode != GL_CCW) {
+        set_error(GL_INVALID_ENUM);
+        return;
+    }
+    gl1.front_face = mode;
+}
+
 void glCullFace(GLenum mode)
 {
+    if (!outside_begin())
+        return;
     if (mode != GL_FRONT && mode != GL_BACK && mode != GL_FRONT_AND_BACK) {
         set_error(GL_INVALID_ENUM);
         return;
@@ -1145,6 +1533,8 @@ void glCullFace(GLenum mode)
 
 void glShadeModel(GLenum mode)
 {
+    if (!outside_begin())
+        return;
     if (mode != GL_FLAT && mode != GL_SMOOTH) {
         set_error(GL_INVALID_ENUM);
         return;
@@ -1192,67 +1582,156 @@ void glReadBuffer(GLenum mode)
     gl1.read_buffer = mode;
 }
 
-void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height,
-                  GLenum format, GLenum type, GLvoid *pixels)
+enum read_channel { READ_RED, READ_GREEN, READ_BLUE, READ_ALPHA, READ_LUMINANCE };
+
+struct read_format {
+    GLenum name;
+    unsigned count;
+    enum read_channel channels[4];
+};
+
+static const struct read_format read_formats[] = {
+    {GL_RED,             1, {READ_RED}},
+    {GL_GREEN,           1, {READ_GREEN}},
+    {GL_BLUE,            1, {READ_BLUE}},
+    {GL_ALPHA,           1, {READ_ALPHA}},
+    {GL_RGB,             3, {READ_RED, READ_GREEN, READ_BLUE}},
+    {GL_RGBA,            4, {READ_RED, READ_GREEN, READ_BLUE, READ_ALPHA}},
+    {GL_LUMINANCE,       1, {READ_LUMINANCE}},
+    {GL_LUMINANCE_ALPHA, 2, {READ_LUMINANCE, READ_ALPHA}},
+};
+
+static unsigned read_element_size(GLenum type)
 {
-    uint8_t *dst = pixels;
-    int components;
-
-    if (!pixels || width < 0 || height < 0 || type != GL_UNSIGNED_BYTE ||
-        (format != GL_RGB && format != GL_RGBA)) {
-        set_error(type == GL_UNSIGNED_BYTE ? GL_INVALID_VALUE : GL_INVALID_ENUM);
-        return;
-    }
-    components = format == GL_RGB ? 3 : 4;
-    memset(dst, 0, (size_t)width * (size_t)height * (size_t)components);
-    if (!gl1.framebuffer.pixels) {
-        return;
-    }
-
-    for (int row = 0; row < height; ++row) {
-        int source_y = gl1.framebuffer.height - 1 - (y + row);
-
-        if (source_y < 0 || source_y >= gl1.framebuffer.height) {
-            continue;
-        }
-        const uint32_t *source = (const uint32_t *)(
-            (const uint8_t *)gl1.framebuffer.pixels +
-            (size_t)source_y * gl1.framebuffer.stride);
-        for (int column = 0; column < width; ++column) {
-            int source_x = x + column;
-            uint8_t *pixel = dst +
-                ((size_t)row * (size_t)width + (size_t)column) * components;
-
-            if (source_x < 0 || source_x >= gl1.framebuffer.width) {
-                continue;
-            }
-            uint32_t value = source[source_x];
-            pixel[0] = (uint8_t)((value >> 16) & 0xffu);
-            pixel[1] = (uint8_t)((value >> 8) & 0xffu);
-            pixel[2] = (uint8_t)(value & 0xffu);
-            if (components == 4) {
-                pixel[3] = 255;
-            }
-        }
+    switch (type) {
+    case GL_UNSIGNED_BYTE: case GL_BYTE: return 1;
+    case GL_UNSIGNED_SHORT: case GL_SHORT: return 2;
+    case GL_UNSIGNED_INT: case GL_INT: case GL_FLOAT: return 4;
+    default: return 0;
     }
 }
 
-void glGetIntegerv(GLenum pname, GLint *params)
+/* Replicating a UNORM8 byte across a word scales it exactly to UNORM16/32.
+ * For signed data the GL 1.0 formula is (scaled - 1) / 2; shifting rounds
+ * half-integer ties upward, including black. Destination may be unaligned. */
+static void pack_component(uint8_t *dst, GLenum type, uint8_t v)
 {
-    if (!params) {
+    switch (type) {
+    case GL_UNSIGNED_BYTE: *dst = v; return;
+    case GL_BYTE: *dst = v >> 1; return;
+    case GL_UNSIGNED_SHORT:
+    case GL_SHORT: {
+        uint16_t bits = (uint16_t)v * UINT16_C(0x101);
+        if (type == GL_SHORT)
+            bits >>= 1;
+        if (gl1.pack.swap_bytes)
+            bits = __builtin_bswap16(bits);
+        memcpy(dst, &bits, sizeof(bits));
         return;
     }
-    switch (pname) {
-    case GL_MAX_TEXTURE_SIZE:
-        *params = 1024;
-        break;
-    case GL_MAX_TEXTURE_UNITS:
-        *params = 1;
-        break;
-    default:
-        *params = 0;
+    default: {
+        uint32_t bits;
+        if (type == GL_FLOAT) {
+            GLfloat f = v / 255.0f;
+            memcpy(&bits, &f, sizeof(bits));
+        } else {
+            bits = v * UINT32_C(0x01010101);
+            if (type == GL_INT)
+                bits >>= 1;
+        }
+        if (gl1.pack.swap_bytes)
+            bits = __builtin_bswap32(bits);
+        memcpy(dst, &bits, sizeof(bits));
+    }
+    }
+}
+
+
+void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height,
+                  GLenum format, GLenum type, GLvoid *pixels)
+{
+    const struct read_format *layout = NULL;
+    const unsigned element = read_element_size(type);
+    if (!outside_begin())
+        return;
+    for (size_t i = 0; i < sizeof(read_formats) / sizeof(read_formats[0]); ++i) {
+        if (read_formats[i].name == format) {
+            layout = &read_formats[i];
+            break;
+        }
+    }
+    if ((!element && type != GL_BITMAP) || (!layout && format != GL_DEPTH_COMPONENT &&
+        format != GL_STENCIL_INDEX && format != GL_COLOR_INDEX)) {
         set_error(GL_INVALID_ENUM);
-        break;
+        return;
+    }
+    if (!layout || type == GL_BITMAP) {
+        /* This RGBA visual exposes a mapped XRGB color buffer only. */
+        set_error(GL_INVALID_OPERATION);
+        return;
+    }
+    if (width < 0 || height < 0) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    if (!width || !height)
+        return;
+    if (!pixels) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+
+    const size_t pixel_bytes = element * layout->count;
+    const size_t row_length = gl1.pack.row_length ? gl1.pack.row_length : width;
+    const size_t align = gl1.pack.alignment;
+    size_t stride, end, last_row, row_end;
+    if (!align || __builtin_mul_overflow(row_length, pixel_bytes, &stride) ||
+        __builtin_add_overflow(stride, align - 1, &stride)) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    stride &= ~(align - 1);
+    /* Check the complete requested layout before submitting any GPU work. */
+    if (__builtin_mul_overflow((size_t)gl1.pack.skip_rows + height - 1, stride, &last_row) ||
+        __builtin_mul_overflow((size_t)gl1.pack.skip_pixels + width, pixel_bytes, &row_end) ||
+        __builtin_add_overflow(last_row, row_end, &end) || end > PTRDIFF_MAX ||
+        (uintptr_t)pixels > UINTPTR_MAX - end) {
+        set_error(GL_INVALID_VALUE);
+        return;
+    }
+    if (!gl1_sync_readback() || !gl1.framebuffer.pixels)
+        return;
+
+    /* Clip only source access. Skipped and out-of-bounds destinations, and
+     * padding after each row, remain the caller's bytes. Wide coordinates
+     * keep extreme GLints from wrapping while computing the intersection. */
+    const int64_t left = x < 0 ? -(int64_t)x : 0;
+    int64_t right = (int64_t)gl1.framebuffer.width - x;
+    if (right > width)
+        right = width;
+    const int64_t bottom = y < 0 ? -(int64_t)y : 0;
+    int64_t top = (int64_t)gl1.framebuffer.height - y;
+    if (top > height)
+        top = height;
+    if (left >= right)
+        return;
+
+    for (int64_t row = bottom; row < top; ++row) {
+        size_t src_y = gl1.framebuffer.height - 1 - (y + row);
+        const uint32_t *src = (const uint32_t *)((const uint8_t *)gl1.framebuffer.pixels +
+                                                 src_y * gl1.framebuffer.stride) + (x + left);
+        uint8_t *dst = (uint8_t *)pixels + ((size_t)gl1.pack.skip_rows + row) * stride +
+                       ((size_t)gl1.pack.skip_pixels + left) * pixel_bytes;
+        for (int64_t col = left; col < right; ++col) {
+            uint32_t pixel = *src++;
+            uint8_t r = pixel >> 16, g = pixel >> 8, b = pixel;
+            unsigned luminance = (unsigned)r + g + b;
+            const uint8_t components[] = {r, g, b, 255, luminance > 255 ? 255 : luminance};
+            for (unsigned c = 0; c < layout->count; ++c) {
+                pack_component(dst, type, components[layout->channels[c]]);
+                dst += element;
+            }
+        }
     }
 }
 
@@ -1262,11 +1741,8 @@ const GLubyte *glGetString(GLenum name)
     case GL_VENDOR:
         return (const GLubyte *)"GROAD";
     case GL_RENDERER:
-#ifdef GROAD_BACKEND_SOFTWARE
-        return (const GLubyte *)"GROAD CPU fixed-pipeline reference";
-#else
-        return (const GLubyte *)"KU5P fixed-pipeline rasterizer";
-#endif
+        return gl1.software ? (const GLubyte *)"GROAD CPU fixed-pipeline reference" :
+                              (const GLubyte *)"KU5P fixed-pipeline rasterizer";
     case GL_VERSION:
         return (const GLubyte *)"1.1 GROAD";
     case GL_EXTENSIONS:
@@ -1279,10 +1755,33 @@ const GLubyte *glGetString(GLenum name)
 
 GLenum glGetError(void)
 {
+    if (!outside_begin())
+        return GL_NO_ERROR;
     GLenum error = gl1.error;
 
     gl1.error = GL_NO_ERROR;
     return error;
+}
+
+static bool gl1_sync_readback(void)
+{
+    if (!gl1.frame_active || !gl1.scene_capture || gl1.readback_current)
+        return true;
+    bool submitted;
+    if (gl1.lighting_errno ||
+        groad_context_readback_capture(gl1.ctx, &gl1.framebuffer, &submitted)) {
+        set_error(GL_INVALID_OPERATION);
+        return false;
+    }
+    if (submitted && gl1.test_framebuffer)
+        ++gl1.test_completed_submissions;
+    gl1.readback_current = true;
+    return true;
+}
+
+uint64_t groad_gl1_test_completed_submissions(void)
+{
+    return gl1.test_completed_submissions;
 }
 
 void glFlush(void)
@@ -1291,6 +1790,8 @@ void glFlush(void)
 
 void glFinish(void)
 {
+    if (!outside_begin() || !gl1_sync_readback())
+        return;
     if (gl1.ctx && groad_context_flush(gl1.ctx) != 0) {
         set_error(GL_INVALID_OPERATION);
     }

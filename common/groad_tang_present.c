@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "groad_tang_present.h"
+#include "groad_gl1_compat.h"
 #include "groad_tang_capture.h"
 #include "taau_live.h"
 #include "taau_native_live.h"
@@ -752,3 +753,13 @@ void groad_tang_present_destroy(struct groad_tang_present *p)
     groad_tang_capture_destroy(p->capture);
     free(p);
 }
+
+const struct groad_gl1_tang_ops groad_tang_present_ops = {
+    .create = groad_tang_present_create,
+    .begin = groad_tang_present_begin,
+    .end = groad_tang_present_end,
+    .drain = groad_tang_present_drain,
+    .completed = groad_tang_present_completed,
+    .async_enabled = groad_tang_present_async_enabled,
+    .destroy = groad_tang_present_destroy,
+};
